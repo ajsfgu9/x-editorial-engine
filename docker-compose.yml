@@ -1,0 +1,26 @@
+services:
+  x-editorial-engine:
+    build: .
+    container_name: x-editorial-engine
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TREND_REPORT_PATH=/input/trend_report.json
+      - STATE_DB_PATH=/app/data/editorial_state.db
+      - OUTPUT_JSON_PATH=/app/data/editorial_report.json
+      - OUTPUT_MD_PATH=/app/data/editorial_brief.md
+      - VISUAL_CARDS_DIR=/app/data/cards
+      - HEALTHCHECK_FILE=/app/data/heartbeat.txt
+    volumes:
+      - editorial-data:/app/data
+      # Option A: Mount host folder where tech-trend-researcher writes trend_report.json
+      - ../tech-trend-researcher/data:/input:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  editorial-data:
