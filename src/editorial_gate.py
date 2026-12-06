@@ -9,8 +9,9 @@ Applies 6 transparent, auditable gates:
 3. Arbitrage-Window Action Routing (blocks late/saturated trends from becoming root posts)
 4. Optional Single-Batch LLM Managing Editor Tie-Breaker (0.55 Quant Phoenix + 0.45 LLM)
 5. Portfolio Diversity Suppression (prevents 2 posts on the same cluster/ticker in one cycle)
-6. AuthorDiversity Spacing & Daily Budget Guard + No-Post Discipline (holds or drops cleanly
-   rather than cannibalizing reach or forcing low-conviction posts)
+6. AuthorDiversity Spacing & Daily Budget Guard + No-Post Discipline (at most 1 root/QT post
+   per cycle; holds extra strong root candidates for the next spacing window rather than
+   cannibalizing reach or forcing low-conviction posts)
 """
 
 from __future__ import annotations
@@ -74,6 +75,7 @@ def arbitrate_candidates(
     min_publish_score: float = 68.0,
     min_sniper_score: float = 60.0,
     max_selected_per_cycle: int = 2,
+    max_root_per_cycle: int = 1,
     max_daily_root_posts: int = 3,
     min_post_spacing_hours: float = 4.0,
     breaking_override_score: float = 86.0,
@@ -196,7 +198,6 @@ def arbitrate_candidates(
                 verdict = "DROP"
                 reject_reasons.append(le.get("reject_reason") or f"LLM Managing Editor rejected ({llm_score:.1f}/100)")
             elif llm_action in {"PUBLISH_ROOT", "QUOTE_TWEET", "SNIPER_REPLY", "DROP"}:
-                # Never allow LLM to promote a SATURATED_LATE story back to PUBLISH_ROOT
                 if phoenix.arbitrage_window == "SATURATED_LATE" and llm_action == "PUBLISH_ROOT":
                     verdict = "SNIPER_REPLY"
                 else:
@@ -246,12 +247,13 @@ def arbitrate_candidates(
 
     evaluated.sort(key=lambda d: (d.final_editorial_score, d.evidence.evidence_richness_score), reverse=True)
 
-    # Gate 5 & 6b: Portfolio Diversity + AuthorDiversity Spacing / Daily Budget Guard
+    # Gate 5 & 6b: Portfolio Diversity + AuthorDiversity Spacing / Intra-Cycle Root Cap
     selected: list[EditorialDecision] = []
     held: list[EditorialDecision] = []
     selected_tokens: list[set[str]] = []
     selected_clusters: set[str] = set()
     selected_primary_tags: set[str] = set()
+    selected_feed_posts = 0
 
     in_spacing_cooldown = hours_since_last is not None and hours_since_last < min_post_spacing_hours
     daily_budget_exhausted = posts_today >= max_daily_root_posts
@@ -260,7 +262,6 @@ def arbitrate_candidates(
         cand = dec.candidate
         ctoks = _topic_tokens(f"{cand.title} {cand.specific_tech} {cand.bottleneck_addressed}")
 
-        # Prevent selecting two posts on the same cluster/topic or same primary ticker in one cycle
         if cand.cluster_id and cand.cluster_id in selected_clusters:
             dec.verdict = "DROP"
             dec.rejection_reasons.append("Redundant cluster already represented by higher-ranked winner")
@@ -282,21 +283,29 @@ def arbitrate_candidates(
 
         # AuthorDiversity protection for root / QT posts (sniper replies don't trigger feed author-diversity penalty)
         is_feed_post = dec.verdict in {"PUBLISH_ROOT", "QUOTE_TWEET"}
-        if is_feed_post and (daily_budget_exhausted or in_spacing_cooldown):
-            if dec.final_editorial_score >= breaking_override_score and not daily_budget_exhausted:
-                dec.selection_reasons.append(
-                    f"Breaking override ({dec.final_editorial_score:.1f} >= {breaking_override_score:.1f}) bypassed spacing hold"
-                )
-            else:
-                reason = (
-                    f"Daily root-post budget full ({posts_today}/{max_daily_root_posts}) — protects Phoenix AuthorDiversity"
-                    if daily_budget_exhausted
-                    else f"Spacing cooldown active ({hours_since_last:.1f}h < {min_post_spacing_hours:.1f}h since last post)"
-                )
+        if is_feed_post:
+            if selected_feed_posts >= max_root_per_cycle:
                 dec.verdict = "HOLD"
-                dec.rejection_reasons.append(reason)
+                dec.rejection_reasons.append(
+                    f"Held for next +{min_post_spacing_hours:.0f}h window ({selected_feed_posts} root/QT post already selected this cycle — protects Phoenix AuthorDiversity)"
+                )
                 held.append(dec)
                 continue
+            if daily_budget_exhausted or in_spacing_cooldown:
+                if dec.final_editorial_score >= breaking_override_score and not daily_budget_exhausted:
+                    dec.selection_reasons.append(
+                        f"Breaking override ({dec.final_editorial_score:.1f} >= {breaking_override_score:.1f}) bypassed spacing hold"
+                    )
+                else:
+                    reason = (
+                        f"Daily root-post budget full ({posts_today}/{max_daily_root_posts}) — protects Phoenix AuthorDiversity"
+                        if daily_budget_exhausted
+                        else f"Spacing cooldown active ({hours_since_last:.1f}h < {min_post_spacing_hours:.1f}h since last post)"
+                    )
+                    dec.verdict = "HOLD"
+                    dec.rejection_reasons.append(reason)
+                    held.append(dec)
+                    continue
 
         if len(selected) >= max_selected_per_cycle:
             dec.verdict = "HOLD"
@@ -306,6 +315,8 @@ def arbitrate_candidates(
 
         dec.rank = len(selected) + 1
         selected.append(dec)
+        if is_feed_post:
+            selected_feed_posts += 1
         selected_tokens.append(ctoks)
         if cand.cluster_id:
             selected_clusters.add(cand.cluster_id)
